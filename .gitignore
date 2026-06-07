@@ -1,0 +1,5 @@
+artifacts/*
+!artifacts/.gitkeep
+.env
+*.log
+.DS_Store

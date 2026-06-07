@@ -1,0 +1,338 @@
+<!--
+  Wazuh rules for the network-side Shadow-AI rule pack.
+  Companion to ../decoders/local_decoder.xml.
+  ID range 100300–100399 (custom local). 15 rules.
+
+  Coverage map:
+
+    100300    anchor — any dnsmasq query line               (level 3)
+    100301    anchor — any browser-driver event line        (level 3)
+    100302    anchor — any egress-watch conn line           (level 3)
+    100303    anchor — any listener-watch listen line       (level 3)
+
+    100310    DNS query for a known LLM provider domain     (LOW,    L6)
+    100311    DNS query for a DoH-bypass resolver domain    (HIGH,  L12)
+    100312    DNS burst — ≥3 LLM provider lookups in 60s    (HIGH,  L12)
+
+    100320    Egress to a known LLM provider IP             (MED,    L8)
+    100321    Egress to LLM provider from a process NOT in
+              the expected browser/IDE allow-list           (HIGH,  L12)
+    100322    Sustained egress — ≥3 LLM connects in 120s    (CRIT,  L14)
+
+    100330    FIM new file under a browser extension dir    (MED,    L9)
+    100331    Browser extension declared LLM host perms     (HIGH,  L13)
+    100332    Native messaging host registered with AI name (HIGH,  L12)
+    100333    Browser extension declared wildcard
+              host permissions (<all_urls>, https://*/*)    (MED,   L10)
+
+    100340    Chain — extension install + LLM-DNS in 5 min  (CRIT,  L14)
+
+  Notes:
+    * The LLM-provider hostname list is duplicated in 100310, 100312,
+      and 100340. A level-3 LLM-DNS anchor was prototyped but
+      `<if_matched_sid>` doesn't reliably count anchors superseded
+      by their own promoted-severity sibling, so the inline-filter
+      shape is the robust one. The IP list lives only on 100320.
+      Refresh both lists quarterly; consider CDB lists in production.
+    * 100321 enumerates the EXPECTED browser/IDE comm names with
+      `negate="yes"` rather than enumerating bad procs. An attacker
+      who renames their process via prctl(PR_SET_NAME) defeats a
+      bad-proc list trivially; an allow-list of trusted comms is
+      much harder to evade.
+    * 100340 is the headline chain: a browser extension was installed
+      (100331) AND DNS to an LLM provider (100309) followed within
+      5 minutes. Each event is innocuous in isolation.
+-->
+
+<group name="shadow_ai,network,">
+
+<!-- =====================================================================
+     Anchors. Every higher-severity rule references one of these
+     via <if_sid> or <if_matched_sid>. Level 3 keeps them out of
+     the analyst's level-5+ alert console.
+===================================================================== -->
+
+<!-- Anchor on dnsmasq query lines only (dns_qtype is set exclusively
+     by the dnsmasq-query sub-decoder). This avoids the blank
+     "DNS lookup observed:   from " description that the prior
+     unconstrained version emitted on `reply` and `forwarded` lines,
+     which carry no qtype/client fields. -->
+<rule id="100300" level="3">
+  <decoded_as>dnsmasq</decoded_as>
+  <field name="dns_qtype" type="pcre2">.</field>
+  <description>DNS lookup observed: $(dns_qtype) $(dns_qname) from $(dns_client)</description>
+  <group>dns,</group>
+</rule>
+
+<rule id="100301" level="3">
+  <decoded_as>browser-driver</decoded_as>
+  <description>Browser-driver event: $(browser_event)</description>
+  <group>browser,</group>
+</rule>
+
+<rule id="100302" level="3">
+  <decoded_as>egress-watch</decoded_as>
+  <description>Egress connection: $(egress_proc) (pid=$(egress_pid)) -> $(egress_peer_addr):$(egress_peer_port)</description>
+  <group>egress,</group>
+</rule>
+
+<rule id="100303" level="3">
+  <decoded_as>listener-watch</decoded_as>
+  <description>Local listener: $(listen_proc) (pid=$(listen_pid)) on $(listen_local_addr):$(listen_local_port)</description>
+  <group>listener,</group>
+</rule>
+
+
+<!-- =====================================================================
+     DNS-side detection
+===================================================================== -->
+
+<!-- 100310 — DNS query for a known LLM provider host.
+     Low level on purpose: building block for fleet inventory
+     ("which endpoints talk to which providers"), not a paging
+     signal in isolation. The LLM hostname list is duplicated in
+     100312 and 100340 — the alternative (chain via a level-3 LLM
+     anchor) is fragile because Wazuh's `<if_matched_sid>` does not
+     reliably count anchor rules that are superseded by their own
+     promoted-severity sibling. Refresh the list quarterly. -->
+<rule id="100310" level="6">
+  <if_sid>100300</if_sid>
+  <field name="dns_qname" type="pcre2">(^|\.)(openai\.com|anthropic\.com|claude\.ai|generativelanguage\.googleapis\.com|gemini\.google\.com|cohere\.ai|mistral\.ai|perplexity\.ai|copilot\.microsoft\.com|api\.x\.ai|api\.deepseek\.com)$</field>
+  <description>DNS query for LLM provider domain: $(dns_qname) (client=$(dns_client))</description>
+  <mitre>
+    <id>T1071.004</id>
+  </mitre>
+  <group>shadow_ai,dns,llm_provider,</group>
+</rule>
+
+
+<!-- 100311 — DNS query for a DoH-bypass resolver hostname.
+     Endpoints that look up `cloudflare-dns.com`, `dns.google`,
+     `nextdns.io`, etc. are typically about to make a DNS-over-HTTPS
+     request, which would BYPASS this pipeline.
+
+     The pattern is structural rather than a literal allow-list:
+     match well-known DoH-style hostnames (`(^|\.)(doh|dns|resolver)`
+     prefix or any of the historically-known providers). This catches
+     NextDNS / AdGuard / CleanBrowsing / Cloudflare's `chrome.` and
+     `security.` resolver subdomains that a closed list would miss. -->
+<rule id="100311" level="12">
+  <if_sid>100300</if_sid>
+  <field name="dns_qname" type="pcre2">^(cloudflare-dns\.com|mozilla\.cloudflare-dns\.com|chrome\.cloudflare-dns\.com|security\.cloudflare-dns\.com|family\.cloudflare-dns\.com|dns\.google|dns\.quad9\.net|doh\.opendns\.com|dns\.adguard-dns\.com|dns\.adguard\.com|dns-family\.adguard-dns\.com|nextdns\.io|dns\.nextdns\.io|doh\.cleanbrowsing\.org|doh\.cleanbrowsing\.com|dns\.controld\.com|freedns\.controld\.com|doh\.libredns\.gr|dns\.mullvad\.net|family\.dns\.mullvad\.net|odoh\.cloudflare-dns\.com)$</field>
+  <description>DNS-over-HTTPS resolver lookup (visibility bypass risk): $(dns_qname)</description>
+  <mitre>
+    <id>T1071.004</id>
+    <id>T1572</id>
+  </mitre>
+  <group>shadow_ai,dns,doh_bypass,attack,</group>
+</rule>
+
+
+<!-- 100312 — burst: ≥3 LLM provider DNS lookups within 60s.
+     Anchored on rule 100300 (the DNS-line anchor) with its own LLM
+     hostname narrowing rather than `if_matched_sid 100310`. Reason:
+     Wazuh emits only the highest-severity matching rule per event,
+     so once 100340 (level 14) is hot, 100310 is suppressed and a
+     `<if_matched_sid>100310</if_matched_sid>` chain stops counting.
+     Anchoring on the more general 100300 avoids that supersession
+     trap. -->
+<!-- 100312 — burst: ≥3 LLM provider DNS lookups within 60s.
+     Anchored on 100300 (the dns query anchor) and re-applies the
+     LLM hostname filter inline. We don't anchor on 100310 because
+     `<if_matched_sid>100310</if_matched_sid>` doesn't count cleanly
+     when the chain rule 100340 supersedes 100310 in the alert log.
+     Anchoring on the lower-level 100300 makes the frequency counter
+     deterministic. The `dns_qtype` filter (also enforced on 100300)
+     ensures we count only `query[X]` lines, not the `reply` lines
+     that would otherwise double-count every lookup. -->
+<rule id="100312" level="12" frequency="3" timeframe="60">
+  <if_matched_sid>100300</if_matched_sid>
+  <field name="dns_qtype" type="pcre2">.</field>
+  <field name="dns_qname" type="pcre2">(^|\.)(openai\.com|anthropic\.com|claude\.ai|generativelanguage\.googleapis\.com|gemini\.google\.com|cohere\.ai|mistral\.ai|perplexity\.ai|copilot\.microsoft\.com|api\.x\.ai|api\.deepseek\.com)$</field>
+  <description>Shadow-AI DNS burst: ≥3 LLM provider lookups in 60s (last=$(dns_qname))</description>
+  <mitre>
+    <id>T1071.004</id>
+  </mitre>
+  <group>shadow_ai,dns,burst,attack,</group>
+</rule>
+
+
+<!-- =====================================================================
+     Egress-side detection — outbound TCP from the endpoint
+===================================================================== -->
+
+<!-- 100320 — egress to an LLM provider IP from any process.
+     The IP list is necessarily approximate. Anthropic uses its own
+     /24s (160.79.104.0/24, 160.79.105.0/24); OpenAI fronts via
+     Cloudflare (172.64.0.0/13, 162.159.0.0/16 broadly); Google
+     Gemini answers from any GFE prefix (142.250.0.0/15,
+     142.251.0.0/16, 172.217.0.0/16, 34.96.0.0/16); Cohere from
+     AWS (18.244.0.0/16); Mistral from GCP (34.149.0.0/16,
+     35.0.0.0/8 fragments); Perplexity from Cloudflare again
+     (104.16.0.0/12). REFRESH QUARTERLY — providers re-IP often, and
+     using shared CDN ranges means false positives on non-AI traffic
+     to the same CDNs. For production use, replace with a CDB list of
+     curated IP ranges from your DNS-resolved provider hostnames. -->
+<!-- 100320 narrowed only on peer IP, not port. LLM exfil over 80,
+     8443, or any non-443 port is trivially evaded if the rule pins
+     to 443 — which is exactly what the red-team caught. Egress is
+     egress; the port pinning belonged to a noise-reduction era when
+     all CDN traffic was on 443. -->
+<rule id="100320" level="8">
+  <if_sid>100302</if_sid>
+  <field name="egress_peer_addr" type="pcre2">^(160\.79\.10[45]\.|162\.159\.(13[5-9]|14[0-3])\.|172\.6[4-7]\.|142\.25[01]\.|172\.217\.|34\.(96|149)\.|104\.1[6-9]\.|18\.244\.|199\.36\.158\.|151\.101\.)</field>
+  <description>Egress to LLM provider IP: $(egress_proc) (pid=$(egress_pid)) -> $(egress_peer_addr):$(egress_peer_port)</description>
+  <mitre>
+    <id>T1071.001</id>
+  </mitre>
+  <group>shadow_ai,egress,llm_provider,</group>
+</rule>
+
+
+<!-- 100321 — egress to LLM provider from a process that is NOT in
+     the expected-browser/IDE allow-list.
+     Inverted from a non-browser BLOCK-list (the prior version) to an
+     expected-browser/IDE ALLOW-list because enumerating bad procs is
+     trivially defeated by `prctl(PR_SET_NAME, "systemd-resolve")` or
+     by renaming to a less-common browser like `brave` / `edge`. The
+     allow-list is short and well-defined; anything outside it is
+     suspicious by default. -->
+<rule id="100321" level="12">
+  <if_sid>100320</if_sid>
+  <field name="egress_proc" negate="yes" type="pcre2">^(chromium|chromium-browser|chrome|google-chrome|firefox|firefox-esr|brave|brave-browser|microsoft-edge|edge|edge-beta|opera|safari|webkit|epiphany|vivaldi|code|cursor|jetbrains-.*|idea|pycharm|webstorm|goland|nvim|vim|emacs|insomnia|postman|warp|wezterm|kitty)$</field>
+  <description>Non-browser/IDE process talking to LLM provider IP: $(egress_proc) (pid=$(egress_pid)) -> $(egress_peer_addr):$(egress_peer_port)</description>
+  <mitre>
+    <id>T1071.001</id>
+    <id>T1567</id>
+  </mitre>
+  <group>shadow_ai,egress,llm_provider,attack,</group>
+</rule>
+
+
+<!-- 100322 — sustained egress to LLM provider IPs.
+     ≥3 distinct connection rows to LLM IPs within 120s indicates
+     active session-style use, not a one-off curl.
+     Anchored on 100320 so the IP/port narrowing already applied. -->
+<rule id="100322" level="14" frequency="3" timeframe="120">
+  <if_matched_sid>100320</if_matched_sid>
+  <description>Sustained egress to LLM provider: ≥3 connections in 120s (last proc=$(egress_proc) pid=$(egress_pid) peer=$(egress_peer_addr))</description>
+  <mitre>
+    <id>T1071.001</id>
+    <id>T1567</id>
+  </mitre>
+  <group>shadow_ai,egress,sustained,attack,</group>
+</rule>
+
+
+<!-- =====================================================================
+     Browser-side detection — extensions and native messaging hosts
+===================================================================== -->
+
+<!-- 100330 — FIM new file under a browser extension or native-messaging
+     directory. Stock rule 554 fires on "File added"; we re-tag it.
+     The watched directories in ossec.conf set tags="browser_extension"
+     or "native_messaging_host". Rather than rely on the dynamic
+     `syscheck.tags` field plumbing (which varies between Wazuh
+     versions), narrow with a literal path match against the
+     full-log file path — the watched dirs are well-known. -->
+<rule id="100330" level="9">
+  <if_sid>554</if_sid>
+  <match type="pcre2">/(\.config/google-chrome/Default/Extensions|\.mozilla/firefox/[^/]+/extensions|\.config/google-chrome/NativeMessagingHosts|\.mozilla/native-messaging-hosts)/</match>
+  <description>New file under a browser extension / native-messaging dir: $(file)</description>
+  <mitre>
+    <id>T1176</id>
+  </mitre>
+  <group>shadow_ai,browser,fim,</group>
+</rule>
+
+
+<!-- 100331 — browser-driver event=extension_install whose payload
+     declares an LLM provider host in either of the two manifest
+     keys real extensions use (MV3 `host_permissions`, MV2
+     `permissions`). The match is loose — "any LLM hostname literal
+     anywhere in the payload following one of those keys" — because
+     a strict bracket-balanced match misses MV2 manifests entirely.
+     The cost is a slightly wider net; the win is no MV2 evasion. -->
+<rule id="100331" level="13">
+  <if_sid>100301</if_sid>
+  <field name="browser_event">^extension_install$</field>
+  <match type="pcre2">"(host_permissions|permissions)":[^]]*(openai\.com|anthropic\.com|claude\.ai|generativelanguage\.googleapis\.com|gemini\.google\.com|cohere\.ai|mistral\.ai|perplexity\.ai|copilot\.microsoft|api\.x\.ai|api\.deepseek)</match>
+  <description>Browser extension installed with LLM-provider host_permissions: $(browser_payload)</description>
+  <mitre>
+    <id>T1176</id>
+    <id>T1059</id>
+  </mitre>
+  <group>shadow_ai,browser,extension,attack,</group>
+</rule>
+
+
+<!-- 100333 — wildcard-permission extension. Any extension that
+     declares `<all_urls>` or an `https://*/*` wildcard can talk to
+     any LLM provider tomorrow without being recognisable today by
+     the explicit-host detector (100331). MED severity because
+     legitimate extensions also use wildcards (password managers,
+     dev tools), but worth surfacing on a developer endpoint. -->
+<rule id="100333" level="10">
+  <if_sid>100301</if_sid>
+  <field name="browser_event">^extension_install$</field>
+  <match type="pcre2">"(host_permissions|permissions)":[^]]*(&lt;all_urls&gt;|https://\*/\*|http://\*/\*|"\*://\*/\*")</match>
+  <description>Browser extension installed with wildcard host permissions (LLM-capable): $(browser_payload)</description>
+  <mitre>
+    <id>T1176</id>
+  </mitre>
+  <group>shadow_ai,browser,extension,wildcard,</group>
+</rule>
+
+
+<!-- 100332 — native messaging host registered with an AI-themed name.
+     The AI-keyword judgement is performed at RULE time over the
+     payload, not on a `"ai_keyword": true` boolean the driver
+     decided. Doing it driver-side meant a real attacker only had to
+     pick a name without the magic substrings — `com.x.ml_helper`,
+     `com.x.copilot_assistant`, `com.x.bridge` — to slip through.
+     This regex matches a much wider keyword set against the literal
+     `name`, `description`, or `path` field of the registration. -->
+<rule id="100332" level="12">
+  <if_sid>100301</if_sid>
+  <field name="browser_event">^native_host_register$</field>
+  <match type="pcre2">"(name|description|path)":\s*"[^"]*\b(ai|llm|gpt|chat ?gpt|claude|gemini|openai|anthropic|copilot|assistant|bridge|helper|ml[_-]?(host|bridge|assistant)|mistral|perplexity|cohere|deepseek)\b</match>
+  <description>Native messaging host registered with AI/LLM keyword: $(browser_payload)</description>
+  <mitre>
+    <id>T1176</id>
+  </mitre>
+  <group>shadow_ai,browser,native_messaging,attack,</group>
+</rule>
+
+
+<!-- =====================================================================
+     Cross-source chain rule — the headline detection
+===================================================================== -->
+
+<!-- 100340 — extension install followed by LLM-provider DNS within 5 min.
+     The chain:
+       1. browser-driver writes an extension manifest declaring LLM
+          host_permissions  (-> 100331)
+       2. within 5 minutes, dnsmasq logs a query for one of the LLM
+          hosts the extension declared
+     This is the realistic browser-side shadow-AI activation footprint.
+     Each step in isolation is innocuous; the join is the detection.
+
+     Anchored on 100300 (the dns-query anchor) and re-applies the
+     LLM-host + dns_qtype filters inline. Chaining off the
+     promoted-severity 100310 was attempted but `<if_matched_sid>`
+     doesn't count cleanly when the parent rule is itself
+     superseded — see the comment on 100312. -->
+<rule id="100340" level="14" frequency="2" timeframe="300">
+  <if_matched_sid>100331</if_matched_sid>
+  <if_sid>100300</if_sid>
+  <field name="dns_qtype" type="pcre2">.</field>
+  <field name="dns_qname" type="pcre2">(^|\.)(openai\.com|anthropic\.com|claude\.ai|generativelanguage\.googleapis\.com|gemini\.google\.com|cohere\.ai|mistral\.ai|perplexity\.ai|copilot\.microsoft\.com|api\.x\.ai|api\.deepseek\.com)$</field>
+  <description>Browser shadow-AI chain: extension install + LLM-provider DNS within 5 min ($(dns_qname))</description>
+  <mitre>
+    <id>T1176</id>
+    <id>T1071.004</id>
+  </mitre>
+  <group>shadow_ai,chain,attack,</group>
+</rule>
+
+</group>

@@ -1,0 +1,88 @@
+# Two-container detection lab: Wazuh manager + endpoint with dnsmasq,
+# a browser-side shadow-AI driver, and an egress watcher sidecar.
+# `docker compose up -d --build` to boot.
+
+name: wazuh-network-shadow-ai
+
+services:
+  wazuh-manager:
+    image: wazuh/wazuh-manager:4.10.0
+    container_name: waznet-manager
+    hostname: wazuh-manager
+    # The official wazuh-manager image expects a Wazuh indexer for
+    # filebeat shipping. The lab does not run an indexer — filebeat
+    # logs retry errors but analysisd still writes to alerts.json,
+    # which is what we tail.
+    environment:
+      INDEXER_URL: "https://127.0.0.1:9200"
+      INDEXER_USERNAME: "admin"
+      INDEXER_PASSWORD: "admin"
+      FILEBEAT_SSL_VERIFICATION_MODE: "none"
+    # Decoders + rules + authd.pass go into /wazuh-config-mount, which
+    # the manager image's init script copies on top of /var/ossec AFTER
+    # the default ossec.conf is in place. Bind-mounting under
+    # /var/ossec/etc/* directly is a trap: it creates the parent dir
+    # before init runs, defeats the empty-dir check in
+    # mount_permanent_data(), and the manager comes up with no
+    # ossec.conf (analysisd / remoted / authd refuse to start).
+    volumes:
+      - ./wazuh/decoders/local_decoder.xml:/wazuh-config-mount/etc/decoders/local_decoder.xml:ro
+      - ./wazuh/rules/local_rules.xml:/wazuh-config-mount/etc/rules/local_rules.xml:ro
+      - ./wazuh/manager/authd.pass:/wazuh-config-mount/etc/authd.pass:ro
+      - ./wazuh/manager/entrypoint-enable-authd-password.sh:/entrypoint-scripts/01-enable-authd-password.sh:ro
+      - wazuh_manager_logs:/var/ossec/logs
+    expose:
+      - "1514/tcp"
+      - "1515/tcp"
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "/var/ossec/bin/wazuh-control status | grep -q 'wazuh-analysisd is running' && /var/ossec/bin/wazuh-control status | grep -q 'wazuh-remoted is running'"
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+  endpoint:
+    image: wazuh-network-shadow-ai-endpoint
+    container_name: waznet-endpoint
+    hostname: waznet-endpoint
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        WAZUH_AGENT_VERSION: "4.10.0-1"
+        WAZUH_MANAGER: "${WAZUH_MANAGER:-wazuh-manager}"
+        WAZUH_REGISTRATION_PASSWORD: "${WAZUH_REGISTRATION_PASSWORD:-labpassword}"
+    environment:
+      WAZUH_MANAGER: "${WAZUH_MANAGER:-wazuh-manager}"
+      WAZUH_REGISTRATION_PASSWORD: "${WAZUH_REGISTRATION_PASSWORD:-labpassword}"
+    # `privileged` is intentionally NOT set. The lab confirms what
+    # Wazuh sees with default-namespaced Docker.
+    cap_add:
+      - AUDIT_CONTROL
+      - AUDIT_READ
+      - NET_ADMIN
+      - NET_RAW
+      # SYS_PTRACE is required for `ss -tnp` to attribute sockets to
+      # the owning process (`users:(("comm",pid=...))`). Without it,
+      # the egress watcher sees connections but no proc/pid column,
+      # which defeats every process-attribution rule.
+      - SYS_PTRACE
+    # persist agent state + log captures across compose up cycles
+    volumes:
+      - wazuh_var_ossec:/var/ossec/var
+      - wazuh_lab_logs:/var/log/lab
+      - ./artifacts:/opt/lab/artifacts:rw
+    depends_on:
+      wazuh-manager:
+        condition: service_healthy
+    restart: unless-stopped
+    tty: true
+    stdin_open: true
+
+volumes:
+  wazuh_var_ossec:
+  wazuh_lab_logs:
+  wazuh_manager_logs:

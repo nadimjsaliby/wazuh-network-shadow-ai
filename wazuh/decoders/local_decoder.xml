@@ -1,0 +1,91 @@
+<!--
+  Wazuh decoders for the network-side Shadow-AI rule pack.
+  Companion to ../rules/local_rules.xml.
+
+  Targets the four log streams declared in docker/ossec.conf:
+    syslog /var/log/lab/dns-queries.log     (program=dnsmasq)
+    syslog /var/log/lab/browser-driver.log  (program=browser-driver)
+    syslog /var/log/lab/egress-watch.log    (program=egress-watch)
+    syslog /var/log/lab/listener-watch.log  (program=listener-watch)
+
+  Plus stock Wazuh FIM rule 554 for browser-extension and
+  native-messaging-host directories (handled in the rules file).
+
+  Every <regex> uses type="pcre2". OSSEC-flavor regex on Wazuh 4.10
+  doesn't accept brace literals like \{ or \} and chokes on the
+  JSON-payload captures the browser-driver decoder needs. PCRE2 is
+  supported on Wazuh ≥ 4.4.
+-->
+
+<!-- ====================================================================
+     dnsmasq query log
+     Sample lines (man dnsmasq, log-queries=extra disabled):
+       Apr 29 10:49:31 dnsmasq[123]: query[A] api.openai.com from 127.0.0.1
+       Apr 29 10:49:31 dnsmasq[123]: forwarded api.openai.com to 1.1.1.1
+       Apr 29 10:49:31 dnsmasq[123]: reply api.openai.com is 162.159.140.245
+     Narrows on `query[TYPE] HOST` lines: the source-of-truth event for
+     "the endpoint asked for this hostname". The reply line is also
+     captured (separate sub-decoder) so rules that want the resolved
+     IP can correlate.
+==================================================================== -->
+<decoder name="dnsmasq">
+  <program_name>^dnsmasq$</program_name>
+</decoder>
+
+<decoder name="dnsmasq-query">
+  <parent>dnsmasq</parent>
+  <regex type="pcre2">^query\[(\S+)\] (\S+) from (\S+)$</regex>
+  <order>dns_qtype, dns_qname, dns_client</order>
+</decoder>
+
+<decoder name="dnsmasq-reply">
+  <parent>dnsmasq</parent>
+  <regex type="pcre2">^reply (\S+) is (\S+)$</regex>
+  <order>dns_qname, dns_answer</order>
+</decoder>
+
+
+<!-- ====================================================================
+     browser-driver — same shape as the previous lab's mcp-driver:
+     `event=<name> {json-payload}`
+==================================================================== -->
+<decoder name="browser-driver">
+  <program_name>^browser-driver$</program_name>
+</decoder>
+
+<decoder name="browser-driver-fields">
+  <parent>browser-driver</parent>
+  <regex type="pcre2">^event=(\S+) (\{.*\})$</regex>
+  <order>browser_event, browser_payload</order>
+</decoder>
+
+
+<!-- ====================================================================
+     egress-watch — sidecar that emits one syslog line per
+     established TCP connection. Format (see egress-watcher.sh):
+       event=conn local=<addr>:<port> peer=<addr>:<port> proc=<comm> pid=<pid>
+==================================================================== -->
+<decoder name="egress-watch">
+  <program_name>^egress-watch$</program_name>
+</decoder>
+
+<decoder name="egress-watch-conn">
+  <parent>egress-watch</parent>
+  <regex type="pcre2">^event=conn local=(\S+):(\d+) peer=(\S+):(\d+) proc=(\S+) pid=(\d+)$</regex>
+  <order>egress_local_addr, egress_local_port, egress_peer_addr, egress_peer_port, egress_proc, egress_pid</order>
+</decoder>
+
+
+<!-- ====================================================================
+     listener-watch — same shape, listening sockets only.
+       event=listen local=<addr>:<port> proc=<comm> pid=<pid>
+==================================================================== -->
+<decoder name="listener-watch">
+  <program_name>^listener-watch$</program_name>
+</decoder>
+
+<decoder name="listener-watch-listen">
+  <parent>listener-watch</parent>
+  <regex type="pcre2">^event=listen local=(\S+):(\d+) proc=(\S+) pid=(\d+)$</regex>
+  <order>listen_local_addr, listen_local_port, listen_proc, listen_pid</order>
+</decoder>
