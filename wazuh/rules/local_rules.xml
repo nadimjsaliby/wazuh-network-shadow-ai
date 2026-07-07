@@ -228,17 +228,22 @@
      Browser-side detection — extensions and native messaging hosts
 ===================================================================== -->
 
-<!-- 100330 — FIM new file under a browser extension or native-messaging
-     directory. Stock rule 554 fires on "File added"; we re-tag it.
-     The watched directories in ossec.conf set tags="browser_extension"
-     or "native_messaging_host". Rather than rely on the dynamic
-     `syscheck.tags` field plumbing (which varies between Wazuh
-     versions), narrow with a literal path match against the
-     full-log file path — the watched dirs are well-known. -->
+<!-- 100330 — FIM new EXTENSION MANIFEST or NATIVE-MESSAGING HOST
+     registration. Stock rule 554 fires on "File added"; we re-tag it.
+
+     Scoped to the meaningful artifacts only — an extension `manifest.json`
+     (Chrome), a packaged extension `.xpi`/manifest (Firefox), or a native
+     messaging host registration `.json` — NOT every file that lands under
+     the watched directories. Extension installs/updates, profile sync,
+     browser updates, and cache/metadata churn all write plenty of other
+     files under `.../Extensions/`; matching only the manifest/registration
+     cuts that false-positive surface without losing the signal (the real
+     escalations, 100331 and 100340, are content- and correlation-based
+     and still fire). See "Tuning for Production" for the allow-list layer. -->
 <rule id="100330" level="9">
   <if_sid>554</if_sid>
-  <match type="pcre2">/(\.config/google-chrome/Default/Extensions|\.mozilla/firefox/[^/]+/extensions|\.config/google-chrome/NativeMessagingHosts|\.mozilla/native-messaging-hosts)/</match>
-  <description>New file under a browser extension / native-messaging dir: $(file)</description>
+  <field name="file" type="pcre2">/(\.config/google-chrome/Default/Extensions/[^/]+/[^/]+/manifest\.json|\.mozilla/firefox/[^/]+/extensions/[^/]+\.(xpi|json)|\.config/google-chrome/NativeMessagingHosts/[^/]+\.json|\.mozilla/native-messaging-hosts/[^/]+\.json)$</field>
+  <description>New browser extension manifest / native-messaging host registration: $(file)</description>
   <mitre>
     <id>T1176</id>
   </mitre>
